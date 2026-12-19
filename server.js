@@ -24,7 +24,7 @@ const client = new Client({
 });
 
 client.once('ready', () => {
-    console.log(`🤖 Discord Bot is ready! Logged in as ${client.user.tag}`);
+    console.log('🤖 Discord Bot is ready!');
 });
 
 client.on(Events.InteractionCreate, async interaction => {
@@ -38,43 +38,47 @@ client.on(Events.InteractionCreate, async interaction => {
 
         try {
             // 🛡️ 鉄壁チェック1：ホワイトリスト（valid_orders）に存在するか確認
-            const { data: validOrder } = await supabase
+            const { data: validOrder, error: orderError } = await supabase
                 .from('valid_orders')
                 .select('order_id')
                 .eq('order_id', orderId)
-                .single();
+                .maybeSingle();
 
+            if (orderError) throw new Error('Order lookup failed');
             if (!validOrder) {
-                console.log(`⚠️ 不正アクセス防止: 存在しないID[${orderId}]の入力がありました。`);
+                console.log('未登録の注文を拒否');
                 return interaction.reply({ content: `❌ 無効なサブスクIDです。購入履歴が確認できないか、入力が間違っています。`, ephemeral: true });
             }
 
             // 🛡️ 鉄壁チェック2：既に他の人が使っていないか確認
-            const { data: existingLink } = await supabase
+            const { data: existingLink, error: lookupError } = await supabase
                 .from('links')
                 .select('discord_id')
                 .eq('order_id', orderId)
-                .single();
+                .maybeSingle();
+            if (lookupError) throw new Error('Link lookup failed');
 
             if (existingLink && existingLink.discord_id !== discordId) {
-                console.log(`⚠️ 不正利用防止: ID[${orderId}] は既に別のユーザーが使用しています。`);
+                console.log('別アカウントへの紐付けを拒否');
                 return interaction.reply({ content: `❌ このサブスクIDは、既に別のDiscordアカウントに紐付けられています。`, ephemeral: true });
             }
 
             // チェック通過！保存してロール付与
-            const { error: dbError } = await supabase
-                .from('links')
-                .upsert({ order_id: orderId, discord_id: discordId }, { onConflict: 'order_id' });
-            
-            if (dbError) throw new Error(`Supabase Error: ${dbError.message}`);
+            // 同時申請時に既存の紐付けを上書きしない。本人の再実行ではロール付与だけを再試行する。
+            if (!existingLink) {
+                const { error: dbError } = await supabase
+                    .from('links')
+                    .insert({ order_id: orderId, discord_id: discordId });
+                if (dbError) throw new Error('Link insert failed');
+            }
 
             const member = await interaction.guild.members.fetch(discordId);
             await member.roles.add(ROLE_ID);
             
-            console.log(`✅ [コマンド受付]: 入力[${rawInput}] -> ユーザー[${interaction.user.tag}] に紐づけ＆ロール付与完了`);
+            console.log('紐付け確認・ロール付与完了');
             await interaction.reply({ content: `✅ サブスクID **${orderId}** を照合し、「サブスク」ロールを付与しました！`, ephemeral: true });
         } catch (error) {
-            console.error('❌ エラー:', error.message);
+            console.error('紐付けまたはロール付与に失敗');
             await interaction.reply({ content: `❌ 処理に失敗しました。管理者に連絡してください。`, ephemeral: true });
         }
     }
@@ -100,16 +104,16 @@ app.post('/webhook/appstle-create', async (req, res) => {
     const { error } = await supabase.from('valid_orders').upsert({ order_id: orderId }, { onConflict: 'order_id' });
     
     if (error) {
-        console.error('❌ ホワイトリスト登録エラー:', error.message);
+        console.error('購入記録の登録に失敗');
     } else {
-        console.log(`✨ [新規サブスク購入]: ID[${orderId}] をホワイトリストに登録しました！`);
+        console.log('購入記録を登録');
     }
 });
 
 // ▼ 既存：「解約された時」の通知を受け取る窓口 ▼
 app.post('/webhook/appstle', async (req, res) => {
     res.status(200).send('Webhook Received');
-    console.log('\n======= [Webhook Request: Cancel] =======');
+    console.log('解除イベントを受信');
     
     const rawOrderId = req.body.order_id; 
     if (!rawOrderId) return;
@@ -128,7 +132,7 @@ app.post('/webhook/appstle', async (req, res) => {
                 const member = await guild.members.fetch(discordId).catch(() => null);
                 if (member) {
                     await member.roles.remove(ROLE_ID);
-                    console.log(`🗑️ [剥奪成功]: ユーザー[${member.user.tag}] からロールを外しました。`);
+                    console.log('ロールを解除');
                 }
             }
             // 紐付けデータ（links）から削除
@@ -137,10 +141,10 @@ app.post('/webhook/appstle', async (req, res) => {
 
         // 🛡️ ホワイトリスト（valid_orders）からも完全に削除する
         await supabase.from('valid_orders').delete().eq('order_id', orderId);
-        console.log(`🗑️ データベースからサブスクID[${orderId}]の記録を完全に消去しました。\n`);
+        console.log('解除イベントのDB処理を終了');
 
     } catch (error) {
-        console.error('❌ Discord APIエラー:', error.message);
+        console.error('❌ 解除処理に失敗');
     }
 });
 
@@ -148,6 +152,6 @@ app.post('/webhook/appstle', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`🚀 Web Server is running on http://localhost:${PORT}`);
     if (DISCORD_BOT_TOKEN) {
-        client.login(DISCORD_BOT_TOKEN).catch(err => console.error('❌ Login Error:', err.message));
+        client.login(DISCORD_BOT_TOKEN).catch(err => console.error('❌ Login Error'));
     }
 });
