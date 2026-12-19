@@ -4,6 +4,25 @@ const { Client, GatewayIntentBits, Events } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
+const { timingSafeEqual } = require('node:crypto');
+
+// The two Flow actions have separate bearer credentials. Never log headers.
+function flowAuthorized(req, res, action) {
+    const create = process.env.FLOW_CREATE_SECRET;
+    const cancel = process.env.FLOW_CANCEL_SECRET;
+    const valid = s => typeof s === 'string' && /^[A-Za-z0-9_-]{43,128}$/.test(s);
+    if (!valid(create) || !valid(cancel) || create === cancel) {
+        res.status(503).send('Unavailable');
+        return false;
+    }
+    const expected = Buffer.from('Bearer ' + (action === 'create' ? create : cancel));
+    const provided = Buffer.from(req.get('Authorization') || '');
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+        res.status(401).send('Unauthorized');
+        return false;
+    }
+    return true;
+}
 const PORT = process.env.PORT || 3000;
 
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN ? process.env.DISCORD_BOT_TOKEN.trim() : null;
@@ -93,6 +112,7 @@ app.get('/', (req, res) => {
 
 // ▼ 既存：「購入された時」の通知を受け取る窓口 ▼
 app.post('/webhook/appstle-create', async (req, res) => {
+    if (!flowAuthorized(req, res, 'create')) return;
     res.status(200).send('Webhook Received');
     const rawOrderId = req.body.order_id;
     if (!rawOrderId) return;
@@ -112,6 +132,7 @@ app.post('/webhook/appstle-create', async (req, res) => {
 
 // ▼ 既存：「解約された時」の通知を受け取る窓口 ▼
 app.post('/webhook/appstle', async (req, res) => {
+    if (!flowAuthorized(req, res, 'cancel')) return;
     res.status(200).send('Webhook Received');
     console.log('解除イベントを受信');
     

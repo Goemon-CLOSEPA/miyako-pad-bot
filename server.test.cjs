@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function app({ orderError=false, valid=true, owner=null, lookupError=false, saveError=false }={}) {
+const create = 'a'.repeat(43), cancel = 'b'.repeat(43);
+function app({ orderError=false, valid=true, owner=null, lookupError=false, saveError=false, secrets={FLOW_CREATE_SECRET:create,FLOW_CANCEL_SECRET:cancel} }={}) {
   const actions = [];
   const callbacks = {};
   const orig = { valid, owner };
@@ -48,8 +49,9 @@ function app({ orderError=false, valid=true, owner=null, lookupError=false, save
     '@supabase/supabase-js':{createClient:()=>db},
   };
   vm.runInNewContext(fs.readFileSync(__dirname+'/server.js','utf8'),{
-    require(name){assert.ok(Object.hasOwn(mocks,name));return mocks[name];},
-    process:{env:{SUPABASE_URL:'fixture',SUPABASE_KEY:'fixture',ROLE_ID:'fixture',GUILD_ID:'fixture'}},
+    Buffer,
+    require(name){if(name==='node:crypto')return require(name);assert.ok(Object.hasOwn(mocks,name));return mocks[name];},
+    process:{env:{...secrets,SUPABASE_URL:'fixture',SUPABASE_KEY:'fixture',ROLE_ID:'fixture',GUILD_ID:'fixture'}},
     console:{log(){},error(){},warn(){}},
   },{timeout:2000});
   const link = () => callbacks.command({
@@ -57,8 +59,9 @@ function app({ orderError=false, valid=true, owner=null, lookupError=false, save
     options:{getString:()=> ' ＃fixture '},
     reply:async message=>{assert.equal(message.ephemeral,true); actions.push('private');},
   });
-  const webhook = name => callbacks['/webhook/'+name]({body:{order_id:'test/#fixture'}},
-    {status(code){assert.equal(code,200);return {send(){}};}});
+  const webhook = (name, header='Bearer '+(name==='appstle'?cancel:create), expected=200) =>
+    callbacks['/webhook/'+name]({get(key){assert.equal(key,'Authorization');return header||undefined;},body:{order_id:'test/#fixture'}},
+    {status(code){assert.equal(code,expected);actions.push('status:'+code);return {send(){}};}});
   return {actions,link,webhook};
 }
 for(const [title,fixture,expected] of [
@@ -72,5 +75,19 @@ for(const [title,fixture,expected] of [
 ]){
   test(title,async()=>{const a=app(fixture);await a.link();assert.deepEqual(a.actions,expected);});
 }
-test('登録イベント',async()=>{const a=app();await a.webhook('appstle-create');assert.deepEqual(a.actions,['save:valid_orders']);});
-test('解除時はロール解除後に記録を整理',async()=>{const a=app({owner:'local'});await a.webhook('appstle');assert.deepEqual(a.actions,['revoke','delete:links','delete:valid_orders']);});
+test('登録イベント',async()=>{const a=app();await a.webhook('appstle-create');assert.deepEqual(a.actions,['status:200','save:valid_orders']);});
+test('解除時はロール解除後に記録を整理',async()=>{const a=app({owner:'local'});await a.webhook('appstle');assert.deepEqual(a.actions,['status:200','revoke','delete:links','delete:valid_orders']);});
+for(const route of ['appstle','appstle-create']){
+ for(const [label,header,secrets,status] of [
+  ['欠落','',undefined,401],
+  ['不一致','Bearer '+'c'.repeat(43),undefined,401],
+  ['用途違い','Bearer '+(route==='appstle'?create:cancel),undefined,401],
+  ['未設定',undefined,{},503],
+  ['共用禁止',undefined,{FLOW_CREATE_SECRET:create,FLOW_CANCEL_SECRET:create},503],
+ ]){
+  test(route+' '+label+' は変更なし',async()=>{
+   const a=app({owner:'local',secrets});await a.webhook(route,header,status);
+   assert.deepEqual(a.actions,['status:'+status]);
+  });
+ }
+}
